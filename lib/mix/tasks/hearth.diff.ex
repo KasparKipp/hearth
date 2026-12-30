@@ -15,9 +15,9 @@ defmodule Mix.Tasks.Hearth.Diff.Docs do
 
     ## Usage
 
-        mix hearth.diff <integration>[,<integration>...] [--fail-on any|drift|breaking]
-        mix hearth.diff --all [--fail-on any|drift|breaking]
-        mix hearth.diff <integration> --source <spec> [--fail-on any|drift|breaking]
+        mix hearth.diff <integration>[,<integration>...] [--fail-on any|drift|breaking|source]
+        mix hearth.diff --all [--fail-on any|drift|breaking|source]
+        mix hearth.diff <integration> --source <spec> [--fail-on any|drift|breaking|source]
 
     Re-prunes each integration's source spec (its `.hearth.exs`
     `source:`) with the entry's `tags:`, and compares the result with
@@ -31,12 +31,13 @@ defmodule Mix.Tasks.Hearth.Diff.Docs do
     response schema may return more (a gained enum value, a field no
     longer required). A `readOnly` property never breaks requests, a
     `writeOnly` one never breaks responses.
-    Documentation-only changes are ignored. An operationId rename at
+    Documentation-only changes are ignored, except under
+    `--fail-on source`. An operationId rename at
     the same method and path is drift, not breaking: the report names
     the call sites to rename, and `--sync` keeps the operation selected.
 
     It also lists new upstream operations that `tags:` doesn't select,
-    so you can decide on them. Those never fail the run.
+    so you can decide on them. Those don't fail the run by themselves.
 
     And it lists the entry's overrides that match nothing in the
     source — a typo, a path or operationId renamed upstream, or a patch
@@ -61,10 +62,18 @@ defmodule Mix.Tasks.Hearth.Diff.Docs do
       * `--source <spec>` — compare one integration against another
         local spec file, e.g. a newer version, without editing
         `.hearth.exs`.
-      * `--fail-on any|drift|breaking` — `any` (the default) fails on
-        any drift or on overrides that match nothing;
+      * `--fail-on any|drift|breaking|source` — `any` (the default)
+        fails on any drift or on overrides that match nothing;
         `drift` fails on any drift, reporting the overrides;
-        `breaking` only on breaking changes, reporting the rest.
+        `breaking` only on breaking changes, reporting the rest;
+        `source` fails on everything `any` does, and whenever the
+        source's checksum isn't the recorded `source_sha256`: a changed
+        description, an operation `tags:` doesn't select, even
+        formatting. It also prints the old and new text of changed
+        documentation: that of the pruned spec's operations, schemas
+        and tags, and its `info`. Accept a change with
+        `mix hearth.regen <integration> --sync`, which records the new
+        checksum.
     """
   end
 end
@@ -85,6 +94,7 @@ if Code.ensure_loaded?(Igniter) do
     alias Hearth.Integration.Names
     alias Hearth.Integration.Reprune
     alias Hearth.Spec.Drift
+    alias Hearth.Spec.Drift.Docs, as: DriftDocs
     alias Hearth.Spec.Loader
     alias Hearth.Spec.Selection
 
@@ -99,9 +109,8 @@ if Code.ensure_loaded?(Igniter) do
       }
     end
 
-    # Drift (and, under `--fail-on any`, a stale override) is reported as
-    # an Igniter issue; exit non-zero then, so CI fails. Igniter itself
-    # only prints issues.
+    # What `--fail-on` fails on is reported as an Igniter issue; exit
+    # non-zero then, so CI fails. Igniter itself only prints issues.
     @impl Mix.Task
     def run(argv) do
       case super(argv) do
@@ -130,6 +139,7 @@ if Code.ensure_loaded?(Igniter) do
         "any" -> {:ok, :any}
         "drift" -> {:ok, :drift}
         "breaking" -> {:ok, :breaking}
+        "source" -> {:ok, :source}
         other -> {:error, Messages.bad_fail_on_message(other)}
       end
     end
@@ -155,21 +165,22 @@ if Code.ensure_loaded?(Igniter) do
       with {:ok, igniter, current} <- read_pruned(igniter, key, spec_path),
            {:ok, igniter, result} <- reprune(igniter, key, entry, current) do
         changes = Drift.compare(current, result.pruned, result.merge)
-        unlisted = Selection.unlisted(result.operations, result.rule)
+        source_state = source_state(entry, result.sha256)
 
         report =
-          Messages.report(
-            key,
-            result.source,
-            changes,
-            unlisted,
-            source_state(entry, result.sha256),
-            result.source == Config.source_label(Config.source(entry) || ""),
-            result.stale_overrides
-          )
+          Messages.report(%{
+            key: key,
+            source: result.source,
+            changes: changes,
+            unlisted: Selection.unlisted(result.operations, result.rule),
+            source_state: source_state,
+            entry_source?: result.source == Config.source_label(Config.source(entry) || ""),
+            stale: result.stale_overrides,
+            strict: strict(fail_on, current, result)
+          })
           |> Kernel.<>(split_advice(key, Reprune.splits(result, current)))
 
-        if fails?(changes, result.stale_overrides, fail_on),
+        if fails?(changes, result.stale_overrides, source_state, fail_on),
           do: Igniter.add_issue(igniter, report),
           else: Igniter.add_notice(igniter, report)
       else
@@ -227,19 +238,33 @@ if Code.ensure_loaded?(Igniter) do
       end
     end
 
-    # `sources:` — the keys whose checksum differs from the recorded one.
+    # `sources:` — the keys whose checksum differs from the recorded one,
+    # a source added or removed since included.
     defp changed_sources(recorded, sha256) do
-      case for({key, sha} <- sha256, recorded[key] != sha, do: key) do
+      keys = Enum.uniq(Keyword.keys(sha256) ++ Keyword.keys(recorded))
+
+      case Enum.filter(keys, &(recorded[&1] != sha256[&1])) do
         [] -> :unchanged
         keys -> {:changed, keys}
       end
     end
 
+    defp strict(:source, current, result) do
+      {docs, unlisted?} = DriftDocs.compare(current, result.pruned, result.merge)
+      %{docs: docs, unlisted?: unlisted?}
+    end
+
+    defp strict(_fail_on, _current, _result), do: nil
+
     # `:any` fails on drift or stale overrides, `:drift` on drift only,
-    # `:breaking` on breaking drift only.
-    defp fails?(changes, stale, :any), do: changes != [] or stale != []
-    defp fails?(changes, _stale, :drift), do: changes != []
-    defp fails?(changes, _stale, :breaking), do: Drift.breaking?(changes)
+    # `:breaking` on breaking drift only, `:source` on what `:any` does
+    # and on a source that isn't the recorded one.
+    defp fails?(changes, stale, _source_state, :any), do: changes != [] or stale != []
+    defp fails?(changes, _stale, _source_state, :drift), do: changes != []
+    defp fails?(changes, _stale, _source_state, :breaking), do: Drift.breaking?(changes)
+
+    defp fails?(changes, stale, source_state, :source),
+      do: source_state != :unchanged or fails?(changes, stale, source_state, :any)
   end
 else
   defmodule Mix.Tasks.Hearth.Diff do

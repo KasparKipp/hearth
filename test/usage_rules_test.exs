@@ -98,6 +98,7 @@ defmodule Hearth.UsageRulesTest do
     assert @content =~ "mix hearth.diff stripe"
     assert @content =~ "--fail-on breaking"
     assert @content =~ "--fail-on drift"
+    assert @content =~ "--fail-on source"
     assert @content =~ "source_sha256"
   end
 

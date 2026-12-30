@@ -323,6 +323,13 @@ Make the task deterministic: `source_sha256` is how `diff` tells
 whether the source changed, so a build that writes different bytes for
 the same input (a timestamp, map order) shows up as a changed source.
 
+When the API is only documented as text (a README, a manual) and the
+task builds the spec from that, have it write the document's commit or
+checksum into the spec's `info`. A change to the document then always
+changes the source, even one the spec doesn't capture, so
+`mix hearth.diff acme --fail-on source` fails on it and its report shows
+the old and new `info`.
+
 ## Headers
 
 To send a header on every call, map it to where its value comes from
@@ -360,8 +367,9 @@ both when the operations use it on both sides. A `readOnly` property
 never breaks requests and a `writeOnly` one never breaks responses; a
 `default` added or removed breaks nothing, a changed one breaks
 requests.
-Documentation-only changes are ignored. It also lists new upstream
-operations `tags:` doesn't select yet, without failing.
+Documentation-only changes are ignored, except under
+`--fail-on source`. It also lists new upstream operations `tags:`
+doesn't select yet, without failing for them.
 
 An upstream operationId rename (same method and path) is drift but not
 breaking: `--sync` renames the generated function and keeps the
@@ -375,6 +383,31 @@ CI. `--fail-on drift` fails on drift only, reporting such overrides;
 previews another spec (e.g. a newer version) without touching
 `.hearth.exs`. To apply drift, point `source:` at the spec you want
 and run `mix hearth.regen <int> --sync`.
+
+`--fail-on source` is the strictest: it fails on everything the default
+does, and whenever the source isn't the one recorded in `source_sha256`
+(or none is recorded). Use it when someone should look at every upstream
+change, e.g. for an API that states its limits only in descriptions:
+
+    hearth.diff: acme: no drift against priv/specs/acme.yaml, but the source changed.
+
+    The source changed since the last gen or sync.
+
+    Documentation:
+      ~ CreateMessage.text: description
+          - Maximum length is 40 bytes.
+          + Maximum length is 100 bytes.
+
+    Accept it with:
+
+      mix hearth.regen acme --sync
+
+It lists changed descriptions, summaries, titles, examples and
+`deprecated` flags of the pruned spec's operations, schemas and tags,
+and its `info`. When there's no drift and something else in the pruned
+spec changed (a server, an extension), it says so without listing it.
+Hearth doesn't keep the old source, so for a change outside what `tags:`
+selects it says that the source changed, not what changed.
 
 ## Ownership tokens
 
