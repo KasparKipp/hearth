@@ -204,10 +204,11 @@ defmodule Hearth.Regen.Messages do
 
   # `changes` — `Hearth.Spec.Drift` changes from the old pruned spec to
   # the new one, the same lines `mix hearth.diff` prints.
-  def synced_notice(key, source, spec_path, changes) do
+  def synced_notice(key, source, spec_path, changes, same?) do
     changes =
       case changes do
-        [] -> "No changes: the pruned spec already matched."
+        [] when same? -> "No changes: the pruned spec already matched."
+        [] -> "No drift: only documentation or other details `diff` doesn't count changed."
         changes -> Enum.map_join(changes, "\n", &Hearth.Spec.Drift.format/1)
       end
 

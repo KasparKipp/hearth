@@ -58,7 +58,15 @@ if Code.ensure_loaded?(Igniter) do
               key,
               fields ++ auth_field(result, entry) ++ [source_sha256: result.sha256]
             )
-            |> Igniter.add_notice(Messages.synced_notice(key, result.source, spec_path, drift))
+            |> Igniter.add_notice(
+              Messages.synced_notice(
+                key,
+                result.source,
+                spec_path,
+                drift,
+                previous == result.pruned
+              )
+            )
 
           igniter = note_stale_overrides(igniter, key, result)
 

@@ -170,7 +170,7 @@ defmodule Mix.Tasks.Hearth.DiffTest do
       igniter = gen() |> diff(["pets", "--fail-on", "sometimes"])
 
       assert issue_text(igniter) =~ "--fail-on"
-      assert issue_text(igniter) =~ "`any`, `drift` or `breaking`"
+      assert issue_text(igniter) =~ "`any`, `drift`, `breaking` or `source`"
     end
 
     test "an unsynced tags: edit shows up as drift" do
@@ -190,6 +190,195 @@ defmodule Mix.Tasks.Hearth.DiffTest do
       assert issue_text(igniter) =~ "+ post /pets (createPets)"
       assert issue_text(igniter) =~ "unchanged since the last gen or sync"
       assert issue_text(igniter) =~ "or from a Hearth upgrade"
+    end
+  end
+
+  describe "--fail-on source" do
+    @source_argv ["pets", "--fail-on", "source"]
+
+    # `spec/1` with a change made to the decoded spec.
+    defp edited(fun, changes \\ []),
+      do: changes |> spec() |> JSON.decode!() |> fun.() |> JSON.encode!()
+
+    defp described(text) do
+      edited(
+        &put_in(
+          &1,
+          ["components", "schemas", "Pet", "properties", "name", "description"],
+          text
+        )
+      )
+    end
+
+    defp without_checksum(igniter) do
+      exs =
+        igniter
+        |> Igniter.include_existing_file(".hearth.exs")
+        |> then(&Rewrite.source!(&1.rewrite, ".hearth.exs"))
+        |> Rewrite.Source.get(:content)
+        |> String.replace(~r/\s*source_sha256: "[0-9a-f]+",?/, "")
+
+      put_source(igniter, exs, ".hearth.exs")
+    end
+
+    defp sync(igniter) do
+      igniter |> Igniter.compose_task("hearth.regen", ["pets", "--sync"]) |> apply_igniter!()
+    end
+
+    test "passes when the source is unchanged" do
+      igniter = gen() |> diff(@source_argv)
+
+      assert igniter.issues == []
+      assert notice_text(igniter) =~ "pets: no drift against priv/specs/pets.json."
+      refute notice_text(igniter) =~ "pruned spec"
+      refute notice_text(igniter) =~ "--sync"
+      assert_unchanged(igniter)
+    end
+
+    test "fails on a description-only change, with the old and new text" do
+      igniter =
+        test_project(files: %{"priv/specs/pets.json" => described("Maximum length is 40 bytes.")})
+        |> Igniter.compose_task("hearth.gen", ["priv/specs/pets.json", "--integration", "Pets"])
+        |> apply_igniter!()
+        |> put_source(described("Maximum length is 100 bytes."))
+
+      text = igniter |> diff(@source_argv) |> issue_text()
+
+      assert text =~ "pets: no drift against priv/specs/pets.json, but the source changed."
+
+      assert text =~ """
+             Documentation:
+               ~ Pet.name: description
+                   - Maximum length is 40 bytes.
+                   + Maximum length is 100 bytes.
+             """
+
+      assert text =~ "Accept it with:\n\n  mix hearth.regen pets --sync"
+
+      for fail_on <- ~w(any drift breaking) do
+        other = diff(igniter, ["pets", "--fail-on", fail_on])
+        assert other.issues == []
+        refute notice_text(other) =~ "Documentation:"
+      end
+    end
+
+    test "fails on a new operation `tags:` doesn't select, listing it" do
+      igniter =
+        gen(["--tag", "pets:listPets"]) |> put_source(spec(search: true)) |> diff(@source_argv)
+
+      assert issue_text(igniter) =~ "get /pets/search (searchPets)"
+      assert issue_text(igniter) =~ "Nothing in the pruned spec changed"
+    end
+
+    test "fails on a new operation under a `:none` tag" do
+      store = fn paths ->
+        edited(fn spec ->
+          Enum.reduce(paths, spec, fn path, spec ->
+            put_in(spec, ["paths", path], %{"get" => %{"tags" => ["store"]}})
+          end)
+        end)
+      end
+
+      igniter =
+        test_project(files: %{"priv/specs/pets.json" => store.(["/orders"])})
+        |> Igniter.compose_task(
+          "hearth.gen",
+          ["priv/specs/pets.json", "--integration", "Pets", "--tag", "pets"]
+        )
+        |> apply_igniter!()
+        |> put_source(store.(["/orders", "/refunds"]))
+
+      assert diff(igniter).issues == []
+      assert igniter |> diff(@source_argv) |> issue_text() =~ "Nothing in the pruned spec changed"
+    end
+
+    test "says so when the pruned spec changed in a part it doesn't list" do
+      moved = &put_in(&1, ["servers"], [%{"url" => "https://api2.example.com"}])
+      versioned = &put_in(&1, ["info", "version"], "2.0")
+
+      alone = gen() |> put_source(edited(moved)) |> diff(@source_argv) |> issue_text()
+      assert alone =~ "in a part this report doesn't list"
+      refute alone =~ "Nothing in the pruned spec changed"
+
+      beside =
+        gen() |> put_source(edited(&versioned.(moved.(&1)))) |> diff(@source_argv) |> issue_text()
+
+      assert beside =~ "~ info: version"
+      assert beside =~ "in a part this report doesn't list"
+
+      listed = gen() |> put_source(edited(versioned)) |> diff(@source_argv) |> issue_text()
+      refute listed =~ "in a part this report doesn't list"
+    end
+
+    test "fails on an override that matches nothing, as `any` does" do
+      igniter = gen() |> Igniter.include_existing_file(".hearth.exs")
+
+      exs =
+        igniter
+        |> then(&Rewrite.source!(&1.rewrite, ".hearth.exs"))
+        |> Rewrite.Source.get(:content)
+        |> String.replace(
+          ~s|source: "priv/specs/pets.json"|,
+          ~s|source: "priv/specs/pets.json",\n      overrides: [tags: [Gone: ["/gone*"]]]|
+        )
+
+      text = igniter |> put_source(exs, ".hearth.exs") |> diff(@source_argv) |> issue_text()
+      assert text =~ "no drift against priv/specs/pets.json, but 1 override matches nothing."
+    end
+
+    test "still fails on drift, and lists documentation beside it" do
+      igniter =
+        gen()
+        |> put_source(edited(&put_in(&1, ["info", "version"], "2.0"), pet_age: true))
+        |> diff(@source_argv)
+
+      text = issue_text(igniter)
+      assert text =~ "pets has drifted"
+      assert text =~ "~ Pet: property age added"
+      assert text =~ "~ info: version\n      - 1.0\n      + 2.0"
+      assert text =~ "1 change, none breaking. Apply them with:"
+      refute text =~ "Accept it with"
+    end
+
+    test "fails without a recorded checksum" do
+      igniter = gen() |> without_checksum()
+
+      assert diff(igniter).issues == []
+
+      text = igniter |> diff(@source_argv) |> issue_text()
+      assert text =~ "no `source_sha256`"
+      assert text =~ "mix hearth.regen pets --sync"
+
+      assert (igniter |> sync() |> diff(@source_argv)).issues == []
+    end
+
+    test "--sync accepts the change" do
+      changed = gen() |> put_source(described("A name."))
+      synced = Igniter.compose_task(changed, "hearth.regen", ["pets", "--sync"])
+
+      assert notice_text(synced) =~ "No drift: only documentation"
+      refute notice_text(synced) =~ "already matched"
+
+      synced = apply_igniter!(synced)
+      assert diff(synced, @source_argv).issues == []
+
+      again = Igniter.compose_task(synced, "hearth.regen", ["pets", "--sync"])
+      assert notice_text(again) =~ "No changes: the pruned spec already matched."
+    end
+
+    test "with --source, a candidate that differs from the recorded source fails" do
+      igniter =
+        gen()
+        |> put_source(described("A name."), "priv/specs/pets-v2.json")
+        |> put_source(spec(), "priv/specs/same.json")
+
+      text =
+        igniter |> diff(@source_argv ++ ["--source", "priv/specs/pets-v2.json"]) |> issue_text()
+
+      assert text =~ "no drift against priv/specs/pets-v2.json, but it isn't the recorded source."
+      assert text =~ "To accept it, point `source:` at priv/specs/pets-v2.json"
+
+      assert diff(igniter, @source_argv ++ ["--source", "priv/specs/same.json"]).issues == []
     end
   end
 
@@ -363,7 +552,8 @@ defmodule Mix.Tasks.Hearth.DiffTest do
     test "long_doc covers stale overrides and --fail-on drift" do
       doc = Mix.Tasks.Hearth.Diff.Docs.long_doc()
 
-      assert doc =~ "--fail-on any|drift|breaking"
+      assert doc =~ "--fail-on any|drift|breaking|source"
+      assert doc =~ "`source` fails on everything `any` does"
       assert doc =~ "`drift` fails on any drift"
       assert doc =~ "overrides that match nothing"
     end

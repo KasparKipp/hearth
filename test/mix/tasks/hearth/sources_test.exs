@@ -154,6 +154,51 @@ defmodule Mix.Tasks.Hearth.SourcesTest do
                "no drift"
     end
 
+    test "diff --fail-on source names the source whose documentation changed" do
+      described =
+        orders()
+        |> JSON.decode!()
+        |> put_in(["paths", "/orders/{id}", "get", "description"], "One order.")
+        |> JSON.encode!()
+
+      igniter =
+        generated()
+        |> Igniter.create_new_file("priv/specs/orders.json", described, on_exists: :overwrite)
+        |> apply_igniter!()
+
+      assert Igniter.compose_task(igniter, "hearth.diff", ["kit"]).issues == []
+
+      report =
+        igniter
+        |> Igniter.compose_task("hearth.diff", ["kit", "--fail-on", "source"])
+        |> issue_text()
+
+      assert report =~ "but the source changed"
+      assert report =~ "orders changed since the last gen or sync"
+      assert report =~ "~ get /orders/v1/orders/{id}: description\n      + One order."
+    end
+
+    test "diff --fail-on source counts a source dropped from `sources:`" do
+      igniter =
+        gen([sources: @sources], ["--integration", "Kit", "--tag", "Items"]) |> apply_igniter!()
+
+      exs =
+        igniter
+        |> Igniter.include_existing_file(".hearth.exs")
+        |> then(&Rewrite.source!(&1.rewrite, ".hearth.exs"))
+        |> Rewrite.Source.get(:content)
+        |> String.replace(~r/,\s*orders: "priv\/specs\/orders.json"/, "")
+
+      report =
+        igniter
+        |> Igniter.create_new_file(".hearth.exs", exs, on_exists: :overwrite)
+        |> apply_igniter!()
+        |> Igniter.compose_task("hearth.diff", ["kit", "--fail-on", "source"])
+        |> issue_text()
+
+      assert report =~ "orders changed since the last gen or sync"
+    end
+
     # Both sources define `deadline` identically, so it starts shared;
     # then orders changes its copy.
     defp deadline(props), do: %{"type" => "object", "properties" => props}

@@ -315,6 +315,7 @@ lib/
       drift/schema.ex          # JSON schema shape changes, judged by side (request / response)
       drift/constraints.ex     # constraint keywords (maxLength, pattern, …) → tighter / looser
       drift/usage.ex           # which side each component schema is used on
+      drift/docs.ex            # documentation changes, old and new text (diff --fail-on source)
       drift/copies.ex          # sources: copies (items_x) paired with x across a split / join
     render/                    # pure: data → source strings
       module_names.ex          # every layer's module from Layer 1
@@ -701,12 +702,19 @@ What exists, condensed. The blow-by-blow is in git history.
   as refs to `x`. `Selection.unlisted/2` lists new upstream operations
   `tags:` doesn't mention (informational). `source_sha256` (written by gen and
   `--sync`) says whether the source changed since. Stale overrides ride in
-  the report (`Diff.Messages.report/7`, with a remove-them remedy line), so
+  the report (`Diff.Messages.report/1`, with a remove-them remedy line), so
   they print whether it's an issue or a notice. The report is an Igniter
   issue on drift or stale overrides (`--fail-on any`, the default);
   `--fail-on drift` fails on drift only, and `--fail-on breaking`
   downgrades additive-only drift to a notice — and `run/1` exits 1 on
-  issues. `--sync` prints the same `Drift.format/1` lines for what it
+  issues. `--fail-on source` fails on what `any` does plus any
+  `source_state/2` but `:unchanged` (a missing `source_sha256` included);
+  only then does the report carry `strict:`: `Drift.Docs.compare/3`'s
+  documentation changes (descriptions, summaries, titles, examples,
+  `deprecated`, `info`; matched by place in the spec, line-diffed), and
+  whether anything is left that differs once those are taken out (a
+  server, an extension), which without drift the report says. `--sync`
+  prints the same `Drift.format/1` lines for what it
   applied. Writes nothing (`build:` aside).
 
 ---
